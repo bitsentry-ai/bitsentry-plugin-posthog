@@ -1,3 +1,4 @@
+import { RESERVED_OBJECT_KEYS } from "@bitsentry/plugin-sdk";
 import type { DesktopPluginOperationContext } from "@bitsentry/plugin-sdk";
 import { parseJsonSafely } from "@bitsentry/plugin-sdk/http";
 import {
@@ -22,18 +23,24 @@ export type HogQLResponse = {
 export type IssuesHogQLInput = {
   projectId: string;
   searchQuery?: unknown;
-  since?: unknown;
-  until?: unknown;
+  since?: string;
+  until?: string;
   limit: number;
   cursor?: { timestamp: string; fingerprint: string };
 };
 
 export type EventsHogQLInput = {
   fingerprint: string;
-  since?: unknown;
-  until?: unknown;
+  since?: string;
+  until?: string;
   limit: number;
   cursor?: { timestamp: string; uuid: string };
+};
+
+type ParsedUtcTimestamp = {
+  isoString: string;
+  clickHouseLiteral: string;
+  epochMicros: bigint;
 };
 
 const POSTHOG_LEVELS = new Map<string, string>([
@@ -47,8 +54,14 @@ const POSTHOG_LEVELS = new Map<string, string>([
   ["debug", "debug"],
 ]);
 
+const TIMESTAMP_PATTERN =
+  /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?)?$/i;
+
 function quoteHogQLString(value: string): string {
-  return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+  return `'${value
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/\0/g, "\\0")}'`;
 }
 
 export function escapeHogQLLikePattern(value: string): string {
@@ -59,22 +72,123 @@ function padUtcComponent(value: number, length = 2): string {
   return String(value).padStart(length, "0");
 }
 
+function extractSubMillisecondMicros(fraction: string | undefined): number {
+  if (fraction === undefined || fraction.length <= 3) {
+    return 0;
+  }
+  const padded = fraction.slice(0, 6).padEnd(6, "0");
+  return Number.parseInt(padded.slice(3, 6), 10);
+}
+
+export function parseUtcTimestamp(
+  value: unknown,
+): ParsedUtcTimestamp | undefined {
+  if (value instanceof Date) {
+    const parsedDate = parseIsoDate(value);
+    if (parsedDate === undefined) {
+      return undefined;
+    }
+    return formatParsedUtcTimestamp(parsedDate, 0);
+  }
+
+  if (typeof value !== "string") {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  const match = TIMESTAMP_PATTERN.exec(trimmed);
+  if (match === null) {
+    return undefined;
+  }
+
+  const datePart = match.at(1);
+  if (datePart === undefined) {
+    return undefined;
+  }
+  const timePart = match.at(2);
+  const fractionPart = match.at(3);
+  const zonePart = match.at(4);
+
+  let normalizedForDate = datePart;
+  if (timePart !== undefined) {
+    let msFraction = "";
+    if (fractionPart !== undefined) {
+      msFraction = `.${fractionPart.slice(0, 3).padEnd(3, "0")}`;
+    }
+    const zone = zonePart ?? "Z";
+    normalizedForDate = `${datePart}T${timePart}${msFraction}${zone}`;
+  }
+
+  const parsedDate = parseIsoDate(normalizedForDate);
+  if (parsedDate === undefined) {
+    return undefined;
+  }
+
+  const subMsMicros = extractSubMillisecondMicros(fractionPart);
+  return formatParsedUtcTimestamp(parsedDate, subMsMicros);
+}
+
+function formatParsedUtcTimestamp(
+  parsed: Date,
+  subMsMicros: number,
+): ParsedUtcTimestamp {
+  const year = padUtcComponent(parsed.getUTCFullYear(), 4);
+  const month = padUtcComponent(parsed.getUTCMonth() + 1);
+  const day = padUtcComponent(parsed.getUTCDate());
+  const hours = padUtcComponent(parsed.getUTCHours());
+  const minutes = padUtcComponent(parsed.getUTCMinutes());
+  const seconds = padUtcComponent(parsed.getUTCSeconds());
+  const millis = padUtcComponent(parsed.getUTCMilliseconds(), 3);
+  const micros = padUtcComponent(subMsMicros, 3);
+
+  const clickHouseLiteral = `${year}-${month}-${day} ${hours}:${minutes}:${seconds}.${millis}${micros}`;
+  const epochMicros = BigInt(parsed.getTime()) * 1_000n + BigInt(subMsMicros);
+
+  return {
+    isoString: parsed.toISOString(),
+    clickHouseLiteral,
+    epochMicros,
+  };
+}
+
+export function validateOptionalTimestampFilter(
+  value: unknown,
+  fieldName: string,
+): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+
+  if (typeof value !== "string") {
+    throw new Error(`Invalid PostHog ${fieldName} timestamp filter.`);
+  }
+
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  if (parseUtcTimestamp(trimmed) === undefined) {
+    throw new Error(`Invalid PostHog timestamp filter: ${trimmed}`);
+  }
+
+  return trimmed;
+}
+
 function quoteHogQLUtcDateTime64(value: string): string {
-  const parsed = parseIsoDate(value);
+  const parsed = parseUtcTimestamp(value);
   if (parsed === undefined) {
     throw new Error(`Invalid PostHog timestamp filter: ${value}`);
   }
 
-  const formatted =
-    `${String(parsed.getUTCFullYear())}-${padUtcComponent(parsed.getUTCMonth() + 1)}-${padUtcComponent(parsed.getUTCDate())} ` +
-    `${padUtcComponent(parsed.getUTCHours())}:${padUtcComponent(parsed.getUTCMinutes())}:${padUtcComponent(parsed.getUTCSeconds())}.` +
-    `${padUtcComponent(parsed.getUTCMilliseconds(), 3)}000`;
-
-  return `toDateTime64(${quoteHogQLString(formatted)}, 6, 'UTC')`;
+  return `toDateTime64(${quoteHogQLString(parsed.clickHouseLiteral)}, 6, 'UTC')`;
 }
 
 export function buildIssueWhereFilters(searchQuery: unknown): string[] {
-  const filters = ["event = '$exception'"];
+  const filters = [
+    "event = '$exception'",
+    "coalesce(toString(properties.$exception_fingerprint), '') != ''",
+  ];
   const query = readString(searchQuery);
   if (query.length === 0) {
     return filters;
@@ -94,14 +208,12 @@ export function buildIssueWhereFilters(searchQuery: unknown): string[] {
 
 function buildHavingClause(input: IssuesHogQLInput): string {
   const filters: string[] = [];
-  const since = readString(input.since);
-  if (since.length > 0) {
-    filters.push(`max(timestamp) >= ${quoteHogQLUtcDateTime64(since)}`);
+  if (input.since !== undefined) {
+    filters.push(`max(timestamp) >= ${quoteHogQLUtcDateTime64(input.since)}`);
   }
 
-  const until = readString(input.until);
-  if (until.length > 0) {
-    filters.push(`max(timestamp) <= ${quoteHogQLUtcDateTime64(until)}`);
+  if (input.until !== undefined) {
+    filters.push(`max(timestamp) <= ${quoteHogQLUtcDateTime64(input.until)}`);
   }
 
   if (input.cursor !== undefined) {
@@ -145,16 +257,15 @@ export function buildIssuesHogQL(input: IssuesHogQLInput): string {
 export function buildEventsHogQL(input: EventsHogQLInput): string {
   const filters = [
     "event = '$exception'",
+    "coalesce(toString(uuid), '') != ''",
     `properties.$exception_fingerprint = ${quoteHogQLString(input.fingerprint)}`,
   ];
-  const since = readString(input.since);
-  if (since.length > 0) {
-    filters.push(`timestamp >= ${quoteHogQLUtcDateTime64(since)}`);
+  if (input.since !== undefined) {
+    filters.push(`timestamp >= ${quoteHogQLUtcDateTime64(input.since)}`);
   }
 
-  const until = readString(input.until);
-  if (until.length > 0) {
-    filters.push(`timestamp <= ${quoteHogQLUtcDateTime64(until)}`);
+  if (input.until !== undefined) {
+    filters.push(`timestamp <= ${quoteHogQLUtcDateTime64(input.until)}`);
   }
 
   if (input.cursor !== undefined) {
@@ -217,6 +328,9 @@ export function rowToObject(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [index, column] of columns.entries()) {
+    if (RESERVED_OBJECT_KEYS.has(column)) {
+      continue;
+    }
     out[column] = row[index];
   }
   return out;
@@ -249,12 +363,12 @@ export async function runHogQLQuery(params: {
 }
 
 export function toIsoOrNull(value: unknown): string | null {
-  const parsed = parseIsoDate(value);
+  const parsed = parseUtcTimestamp(value);
   if (parsed === undefined) {
     return null;
   }
 
-  return parsed.toISOString();
+  return parsed.isoString;
 }
 
 export function mapLevel(value: unknown): string {

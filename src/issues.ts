@@ -19,13 +19,17 @@ import {
   limitRows,
   mapLevel,
   normalizeExceptionListEntries,
+  parseUtcTimestamp,
   rowToObject,
   runHogQLQuery,
   toIsoOrNull,
+  validateOptionalTimestampFilter,
 } from "./hogql.js";
 import {
   POSTHOG_PROJECT_QUERY_CONCURRENCY,
-  createSharedOperation,
+  deduplicateProjectIds,
+  formatErrorReason,
+  isIsolatableProjectError,
   mapWithConcurrencySettled,
   optionalNumber,
   pickFirstString,
@@ -69,6 +73,7 @@ type IssueRecord = {
 type PerProjectIssueItem = {
   issue: IssueRecord;
   cursor: IssueCursor | undefined;
+  sortMicros: bigint | null;
 };
 
 type PerProjectIssueResult = {
@@ -193,7 +198,11 @@ function parseIssueCursorEntry(projectId: string, value: unknown): IssueCursor {
 
   const timestamp = readString(value.timestamp);
   const fingerprint = readString(value.fingerprint);
-  if (timestamp.length === 0 || fingerprint.length === 0) {
+  if (
+    timestamp.length === 0 ||
+    fingerprint.length === 0 ||
+    parseUtcTimestamp(timestamp) === undefined
+  ) {
     throw new Error(
       `Invalid PostHog issue pagination cursor for project "${projectId}".`,
     );
@@ -228,40 +237,107 @@ function encodePerProjectIssueCursor(
   return JSON.stringify(Object.fromEntries(cursors));
 }
 
-function issueLastSeenTimestamp(issue: IssueRecord): number {
-  if (issue.lastSeen === null) {
-    return Number.NEGATIVE_INFINITY;
+function compareCodepoints(left: string, right: string): number {
+  if (left < right) {
+    return -1;
   }
-
-  const timestamp = Date.parse(issue.lastSeen);
-  if (Number.isFinite(timestamp)) {
-    return timestamp;
+  if (left > right) {
+    return 1;
   }
-
-  return Number.NEGATIVE_INFINITY;
+  return 0;
 }
 
-function compareTaggedIssues(
-  left: { projectId: string; issue: IssueRecord },
-  right: { projectId: string; issue: IssueRecord },
+function compareHeadItems(
+  leftProjectId: string,
+  left: PerProjectIssueItem,
+  rightProjectId: string,
+  right: PerProjectIssueItem,
 ): number {
-  const leftTime = issueLastSeenTimestamp(left.issue);
-  const rightTime = issueLastSeenTimestamp(right.issue);
-  if (leftTime !== rightTime) {
-    if (rightTime > leftTime) {
+  if (left.sortMicros !== right.sortMicros) {
+    if (left.sortMicros === null) {
+      return 1;
+    }
+    if (right.sortMicros === null) {
+      return -1;
+    }
+    if (right.sortMicros > left.sortMicros) {
       return 1;
     }
     return -1;
   }
 
-  const fingerprintOrder = left.issue.fingerprint.localeCompare(
+  const fingerprintOrder = compareCodepoints(
+    left.issue.fingerprint,
     right.issue.fingerprint,
   );
   if (fingerprintOrder !== 0) {
     return fingerprintOrder;
   }
 
-  return left.projectId.localeCompare(right.projectId);
+  return compareCodepoints(leftProjectId, rightProjectId);
+}
+
+function pickNextQueueIndex(
+  perProjectResults: readonly PerProjectIssueResult[],
+  cursors: readonly number[],
+): number {
+  let bestIndex = -1;
+  let bestProjectId = "";
+  let bestItem: PerProjectIssueItem | undefined;
+
+  for (const [index, result] of perProjectResults.entries()) {
+    const position = cursors.at(index) ?? 0;
+    const candidate = result.issues.at(position);
+    if (candidate === undefined) {
+      continue;
+    }
+    if (
+      bestItem === undefined ||
+      compareHeadItems(result.projectId, candidate, bestProjectId, bestItem) < 0
+    ) {
+      bestIndex = index;
+      bestProjectId = result.projectId;
+      bestItem = candidate;
+    }
+  }
+
+  return bestIndex;
+}
+
+function findLastDefinedCursor(
+  items: readonly PerProjectIssueItem[],
+): IssueCursor | undefined {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const cursor = items.at(index)?.cursor;
+    if (cursor !== undefined) {
+      return cursor;
+    }
+  }
+  return undefined;
+}
+
+function consumeMergedQueues(
+  perProjectResults: readonly PerProjectIssueResult[],
+  limit: number,
+): { mergedIssues: IssueRecord[]; positions: number[] } {
+  const positions = Array.from({ length: perProjectResults.length }, () => 0);
+  const mergedIssues: IssueRecord[] = [];
+
+  while (mergedIssues.length < limit) {
+    const chosenIndex = pickNextQueueIndex(perProjectResults, positions);
+    if (chosenIndex < 0) {
+      break;
+    }
+    const currentPos = positions.at(chosenIndex) ?? 0;
+    const item = perProjectResults.at(chosenIndex)?.issues.at(currentPos);
+    if (item === undefined) {
+      break;
+    }
+    mergedIssues.push(item.issue);
+    positions[chosenIndex] = currentPos + 1;
+  }
+
+  return { mergedIssues, positions };
 }
 
 function mergeIssuesByRecency(
@@ -269,38 +345,23 @@ function mergeIssuesByRecency(
   limit: number,
   failedProjects: readonly FailedProjectCursorState[] = [],
 ): MergedIssuesResult {
-  const tagged: {
-    projectId: string;
-    issue: IssueRecord;
-    cursor: IssueCursor | undefined;
-  }[] = [];
-
-  for (const result of perProjectResults) {
-    for (const item of result.issues) {
-      tagged.push({
-        projectId: result.projectId,
-        issue: item.issue,
-        cursor: item.cursor,
-      });
-    }
-  }
-
-  tagged.sort(compareTaggedIssues);
-
-  const consumedSlice = tagged.slice(0, limit);
+  const { mergedIssues, positions } = consumeMergedQueues(
+    perProjectResults,
+    limit,
+  );
   const nextCursors = new Map<string, IssueCursor>();
   let anyHasMore = false;
 
-  for (const result of perProjectResults) {
-    const consumedItems = consumedSlice.filter(
-      (item) => item.projectId === result.projectId,
+  for (const [index, result] of perProjectResults.entries()) {
+    const consumedCount = positions.at(index) ?? 0;
+    const consumedCursor = findLastDefinedCursor(
+      result.issues.slice(0, consumedCount),
     );
-    const consumedCursor = consumedItems.at(-1)?.cursor;
     const nextCursor = consumedCursor ?? result.startCursor;
     if (nextCursor !== undefined) {
       nextCursors.set(result.projectId, nextCursor);
     }
-    if (consumedItems.length < result.issues.length || result.hasMore) {
+    if (consumedCount < result.issues.length || result.hasMore) {
       anyHasMore = true;
     }
   }
@@ -311,13 +372,17 @@ function mergeIssuesByRecency(
     }
   }
 
+  if (anyHasMore && mergedIssues.length === 0 && nextCursors.size === 0) {
+    anyHasMore = false;
+  }
+
   let nextCursor: string | undefined;
   if (anyHasMore) {
     nextCursor = encodePerProjectIssueCursor(nextCursors);
   }
 
   return {
-    issues: consumedSlice.map((item) => item.issue),
+    issues: mergedIssues,
     hasMore: anyHasMore,
     nextCursor,
   };
@@ -328,8 +393,8 @@ async function runIssuesQuery(params: {
   apiBase: string;
   projectId: string;
   searchQuery: string;
-  since: unknown;
-  until: unknown;
+  since: string | undefined;
+  until: string | undefined;
   limit: number;
   cursor: IssueCursor | undefined;
   operation?: DesktopPluginOperationContext;
@@ -358,13 +423,18 @@ async function runIssuesQuery(params: {
     const raw = rowToObject(row, response.columns);
     const fingerprint = readScalarString(raw.fingerprint);
     const timestamp = readScalarString(raw.last_seen);
+    const parsedTimestamp = parseUtcTimestamp(timestamp);
     let rowCursor: IssueCursor | undefined;
-    if (fingerprint.length > 0 && timestamp.length > 0) {
+    if (fingerprint.length > 0 && parsedTimestamp !== undefined) {
       rowCursor = { timestamp, fingerprint };
     }
     const issue = buildIssueRecord(raw);
     if (issue.id.length > 0) {
-      issues.push({ issue, cursor: rowCursor });
+      issues.push({
+        issue,
+        cursor: rowCursor,
+        sortMicros: parsedTimestamp?.epochMicros ?? null,
+      });
     }
   }
 
@@ -372,13 +442,6 @@ async function runIssuesQuery(params: {
     issues,
     hasMore: overFetched || response.hasMore,
   };
-}
-
-function formatErrorReason(reason: unknown): string {
-  if (reason instanceof Error) {
-    return reason.message;
-  }
-  return "Unknown PostHog query error.";
 }
 
 function throwAllProjectsFailedError(
@@ -395,6 +458,44 @@ function throwAllProjectsFailedError(
   throw new Error(`All PostHog project issue queries failed: ${details}`);
 }
 
+function collectIssueQueryOutcomes(
+  projectIds: readonly string[],
+  settled: readonly PromiseSettledResult<PerProjectIssueResult>[],
+  cursors: ReadonlyMap<string, IssueCursor>,
+) {
+  const fulfilled: PerProjectIssueResult[] = [];
+  const failedProjects: FailedProjectCursorState[] = [];
+  const projectErrors: ProjectQueryError[] = [];
+  let firstFailureReason: unknown;
+
+  for (const [index, outcome] of settled.entries()) {
+    const projectId = projectIds.at(index);
+    if (projectId === undefined) {
+      continue;
+    }
+    if (outcome.status === "fulfilled") {
+      fulfilled.push(outcome.value);
+      continue;
+    }
+    if (!isIsolatableProjectError(outcome.reason)) {
+      if (outcome.reason instanceof Error) {
+        throw outcome.reason;
+      }
+      throw new Error(formatErrorReason(outcome.reason));
+    }
+    if (projectErrors.length === 0) {
+      firstFailureReason = outcome.reason;
+    }
+    failedProjects.push({ projectId, startCursor: cursors.get(projectId) });
+    projectErrors.push({
+      projectId,
+      error: formatErrorReason(outcome.reason),
+    });
+  }
+
+  return { fulfilled, failedProjects, projectErrors, firstFailureReason };
+}
+
 async function queryProjectIssues(params: {
   auth: Record<string, unknown>;
   input: Record<string, unknown>;
@@ -403,12 +504,18 @@ async function queryProjectIssues(params: {
 }): Promise<DesktopPluginCodeActionHandlerResult> {
   const accessToken = requireString(params.auth.accessToken, "accessToken");
   const apiBase = readApiBase(params.auth);
-  const projectIds = readStringArray(params.input.projectIds);
+  const projectIds = deduplicateProjectIds(
+    readStringArray(params.input.projectIds),
+  );
   const limit = boundedInteger(
     params.input.limit,
     DEFAULT_ISSUES_LIMIT,
     MAX_ISSUES_LIMIT,
   );
+  const cursors = decodePerProjectIssueCursor(params.input.cursor);
+  const since = validateOptionalTimestampFilter(params.input.since, "since");
+  const until = validateOptionalTimestampFilter(params.input.until, "until");
+
   if (projectIds.length === 0) {
     return pluginSuccess("Fetched 0 PostHog issues.", {
       issues: [],
@@ -416,75 +523,52 @@ async function queryProjectIssues(params: {
     });
   }
 
-  const cursors = decodePerProjectIssueCursor(params.input.cursor);
-  const shared = createSharedOperation(params.operation);
+  const settled = await mapWithConcurrencySettled(
+    projectIds,
+    POSTHOG_PROJECT_QUERY_CONCURRENCY,
+    async (projectId): Promise<PerProjectIssueResult> => {
+      const startCursor = cursors.get(projectId);
+      const result = await runIssuesQuery({
+        accessToken,
+        apiBase,
+        projectId,
+        searchQuery: params.searchQuery,
+        since,
+        until,
+        limit,
+        cursor: startCursor,
+        operation: params.operation,
+      });
+      return { projectId, startCursor, ...result };
+    },
+    params.operation?.signal,
+  );
 
-  try {
-    const settled = await mapWithConcurrencySettled(
-      projectIds,
-      POSTHOG_PROJECT_QUERY_CONCURRENCY,
-      async (projectId): Promise<PerProjectIssueResult> => {
-        const startCursor = cursors.get(projectId);
-        const result = await runIssuesQuery({
-          accessToken,
-          apiBase,
-          projectId,
-          searchQuery: params.searchQuery,
-          since: params.input.since,
-          until: params.input.until,
-          limit,
-          cursor: startCursor,
-          operation: shared.operation,
-        });
-        return { projectId, startCursor, ...result };
-      },
-      shared.signal,
-    );
-
-    if (params.operation?.signal?.aborted === true) {
-      throw toAbortError(params.operation.signal);
-    }
-
-    const fulfilled: PerProjectIssueResult[] = [];
-    const failedProjects: FailedProjectCursorState[] = [];
-    const projectErrors: ProjectQueryError[] = [];
-    let firstFailureReason: unknown;
-
-    for (const [index, outcome] of settled.entries()) {
-      const projectId = projectIds.at(index);
-      if (projectId === undefined) {
-        continue;
-      }
-      if (outcome.status === "fulfilled") {
-        fulfilled.push(outcome.value);
-      } else {
-        if (projectErrors.length === 0) {
-          firstFailureReason = outcome.reason;
-        }
-        failedProjects.push({ projectId, startCursor: cursors.get(projectId) });
-        projectErrors.push({
-          projectId,
-          error: formatErrorReason(outcome.reason),
-        });
-      }
-    }
-
-    if (fulfilled.length === 0 && projectErrors.length > 0) {
-      throwAllProjectsFailedError(projectErrors, firstFailureReason);
-    }
-
-    const merged = mergeIssuesByRecency(fulfilled, limit, failedProjects);
-    const data: MergedIssuesResult =
-      projectErrors.length > 0 ? { ...merged, projectErrors } : merged;
-    let summary = `Fetched ${String(merged.issues.length)} PostHog issues.`;
-    if (projectErrors.length > 0) {
-      summary = `Fetched ${String(merged.issues.length)} PostHog issues (${String(projectErrors.length)} of ${String(projectIds.length)} projects failed).`;
-    }
-
-    return pluginSuccess(summary, data);
-  } finally {
-    shared.cleanup();
+  if (params.operation?.signal?.aborted === true) {
+    throw toAbortError(params.operation.signal);
   }
+
+  const collected = collectIssueQueryOutcomes(projectIds, settled, cursors);
+  if (collected.fulfilled.length === 0 && collected.projectErrors.length > 0) {
+    throwAllProjectsFailedError(
+      collected.projectErrors,
+      collected.firstFailureReason,
+    );
+  }
+
+  const merged = mergeIssuesByRecency(
+    collected.fulfilled,
+    limit,
+    collected.failedProjects,
+  );
+  const data: MergedIssuesResult = { ...merged };
+  let summary = `Fetched ${String(merged.issues.length)} PostHog issues.`;
+  if (collected.projectErrors.length > 0) {
+    data.projectErrors = collected.projectErrors;
+    summary = `Fetched ${String(merged.issues.length)} PostHog issues (${String(collected.projectErrors.length)} of ${String(projectIds.length)} projects failed).`;
+  }
+
+  return pluginSuccess(summary, data);
 }
 
 export async function queryIssues(

@@ -20,13 +20,17 @@ import {
   limitRows,
   mapLevel,
   normalizeExceptionListEntries,
+  parseUtcTimestamp,
   rowToObject,
   runHogQLQuery,
   toIsoOrNull,
+  validateOptionalTimestampFilter,
 } from "./hogql.js";
 import {
   POSTHOG_PROJECT_QUERY_CONCURRENCY,
-  createSharedOperation,
+  deduplicateProjectIds,
+  formatErrorReason,
+  isIsolatableProjectError,
   mapWithConcurrencySettled,
   pickFirstString,
   readApiBase,
@@ -92,9 +96,15 @@ function extractIssueFingerprint(issueId: string): {
     return { fingerprint: issueId };
   }
 
+  const projectId = issueId.slice(0, colonIndex);
+  const fingerprint = issueId.slice(colonIndex + 1).trim();
+  if (fingerprint.length === 0) {
+    throw new Error("issueId must include a non-empty fingerprint.");
+  }
+
   return {
-    projectId: issueId.slice(0, colonIndex),
-    fingerprint: issueId.slice(colonIndex + 1),
+    projectId,
+    fingerprint,
   };
 }
 
@@ -202,7 +212,11 @@ function parseEventCursorEntry(projectId: string, value: unknown): EventCursor {
 
   const timestamp = readString(value.timestamp);
   const uuid = readString(value.uuid);
-  if (timestamp.length === 0 || uuid.length === 0) {
+  if (
+    timestamp.length === 0 ||
+    uuid.length === 0 ||
+    parseUtcTimestamp(timestamp) === undefined
+  ) {
     throw new Error(
       `Invalid PostHog event pagination cursor for project "${projectId}".`,
     );
@@ -242,8 +256,8 @@ async function runEventsQuery(params: {
   apiBase: string;
   projectId: string;
   fingerprint: string;
-  since: unknown;
-  until: unknown;
+  since: string | undefined;
+  until: string | undefined;
   limit: number;
   cursor: EventCursor | undefined;
   operation?: DesktopPluginOperationContext;
@@ -276,7 +290,11 @@ async function runEventsQuery(params: {
     const raw = rowToObject(row, response.columns);
     const timestamp = readScalarString(raw.timestamp);
     const uuid = readScalarString(raw.uuid);
-    if (timestamp.length > 0 && uuid.length > 0) {
+    if (
+      timestamp.length > 0 &&
+      uuid.length > 0 &&
+      parseUtcTimestamp(timestamp) !== undefined
+    ) {
       nextCursor = { timestamp, uuid };
     }
     const event = buildEventRecord(raw);
@@ -292,13 +310,6 @@ async function runEventsQuery(params: {
   };
 }
 
-function formatErrorReason(reason: unknown): string {
-  if (reason instanceof Error) {
-    return reason.message;
-  }
-  return "Unknown PostHog query error.";
-}
-
 function throwAllEventQueriesFailed(
   projectErrors: readonly ProjectQueryError[],
   firstReason: unknown,
@@ -311,6 +322,16 @@ function throwAllEventQueriesFailed(
     .map((entry) => `${entry.projectId}: ${entry.error}`)
     .join("; ");
   throw new Error(`All PostHog project event queries failed: ${details}`);
+}
+
+function rethrowIfNonIsolatable(reason: unknown): void {
+  if (isIsolatableProjectError(reason)) {
+    return;
+  }
+  if (reason instanceof Error) {
+    throw reason;
+  }
+  throw new Error(formatErrorReason(reason));
 }
 
 function collectEventQueryOutcomes(
@@ -341,9 +362,8 @@ function collectEventQueryOutcomes(
       }
       continue;
     }
-    if (projectErrors.length === 0) {
-      firstFailureReason = outcome.reason;
-    }
+    rethrowIfNonIsolatable(outcome.reason);
+    firstFailureReason ??= outcome.reason;
     projectErrors.push({
       projectId,
       error: formatErrorReason(outcome.reason),
@@ -352,6 +372,10 @@ function collectEventQueryOutcomes(
     if (startCursor !== undefined) {
       nextCursors.set(projectId, startCursor);
     }
+  }
+
+  if (hasMore && events.length === 0 && nextCursors.size === 0) {
+    hasMore = false;
   }
 
   return {
@@ -388,11 +412,13 @@ export async function listIssueEvents(
     MAX_EVENTS_LIMIT,
   );
   const cursors = decodePerProjectEventCursor(input.cursor);
+  const since = validateOptionalTimestampFilter(input.since, "since");
+  const until = validateOptionalTimestampFilter(input.until, "until");
   const { projectId: scopedProjectId, fingerprint } =
     extractIssueFingerprint(issueId);
-  let projectIds = readStringArray(input.projectIds);
+  let projectIds = deduplicateProjectIds(readStringArray(input.projectIds));
   if (scopedProjectId !== undefined && scopedProjectId.length > 0) {
-    projectIds = [scopedProjectId];
+    projectIds = deduplicateProjectIds([scopedProjectId]);
   }
 
   if (projectIds.length === 0) {
@@ -402,64 +428,59 @@ export async function listIssueEvents(
     });
   }
 
-  const shared = createSharedOperation(operation);
-  try {
-    const settled = await mapWithConcurrencySettled(
-      projectIds,
-      POSTHOG_PROJECT_QUERY_CONCURRENCY,
-      async (projectId): Promise<PerProjectEventsResult> => {
-        const startCursor = cursors.get(projectId);
-        const result = await runEventsQuery({
-          accessToken,
-          apiBase,
-          projectId,
-          fingerprint,
-          since: input.since,
-          until: input.until,
-          limit,
-          cursor: startCursor,
-          operation: shared.operation,
-        });
-        return { projectId, startCursor, ...result };
-      },
-      shared.signal,
-    );
+  const settled = await mapWithConcurrencySettled(
+    projectIds,
+    POSTHOG_PROJECT_QUERY_CONCURRENCY,
+    async (projectId): Promise<PerProjectEventsResult> => {
+      const startCursor = cursors.get(projectId);
+      const result = await runEventsQuery({
+        accessToken,
+        apiBase,
+        projectId,
+        fingerprint,
+        since,
+        until,
+        limit,
+        cursor: startCursor,
+        operation,
+      });
+      return { projectId, startCursor, ...result };
+    },
+    operation?.signal,
+  );
 
-    if (operation?.signal?.aborted === true) {
-      throw toAbortError(operation.signal);
-    }
-
-    const collected = collectEventQueryOutcomes(projectIds, settled, cursors);
-    if (collected.fulfilledCount === 0 && collected.projectErrors.length > 0) {
-      throwAllEventQueriesFailed(
-        collected.projectErrors,
-        collected.firstFailureReason,
-      );
-    }
-
-    let nextCursor: string | undefined;
-    if (collected.hasMore) {
-      nextCursor = encodePerProjectEventCursor(collected.nextCursors);
-    }
-
-    const data: Record<string, unknown> = {
-      events: collected.events,
-      hasMore: collected.hasMore,
-      nextCursor,
-    };
-    if (collected.projectErrors.length > 0) {
-      data.projectErrors = collected.projectErrors;
-    }
-
-    return pluginSuccess(
-      formatEventsSummary(
-        collected.events.length,
-        collected.projectErrors.length,
-        projectIds.length,
-      ),
-      data,
-    );
-  } finally {
-    shared.cleanup();
+  if (operation?.signal?.aborted === true) {
+    throw toAbortError(operation.signal);
   }
+
+  const collected = collectEventQueryOutcomes(projectIds, settled, cursors);
+  if (collected.fulfilledCount === 0 && collected.projectErrors.length > 0) {
+    throwAllEventQueriesFailed(
+      collected.projectErrors,
+      collected.firstFailureReason,
+    );
+  }
+
+  let nextCursor: string | undefined;
+  if (collected.hasMore) {
+    nextCursor = encodePerProjectEventCursor(collected.nextCursors);
+  }
+
+  const data: Record<string, unknown> = {
+    events: collected.events,
+    hasMore: collected.hasMore,
+    nextCursor,
+  };
+  if (collected.projectErrors.length > 0) {
+    data.projectErrors = collected.projectErrors;
+  }
+
+  return pluginSuccess(
+    formatEventsSummary(
+      collected.events.length,
+      collected.projectErrors.length,
+      projectIds.length,
+    ),
+    data,
+  );
 }

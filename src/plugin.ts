@@ -30,6 +30,7 @@ import {
   readApiBase,
   readScalarString,
   requestPostHogJson,
+  requireProjectId,
 } from "./http.js";
 import { DEFAULT_ISSUES_LIMIT, listIssues, queryIssues } from "./issues.js";
 import {
@@ -227,7 +228,7 @@ async function getProject(
 ): Promise<DesktopPluginCodeActionHandlerResult> {
   const { auth, input, operation } = context;
   const accessToken = requireString(auth.accessToken, "accessToken");
-  const projectId = requireString(input.projectId, "projectId");
+  const projectId = requireProjectId(input.projectId);
   const apiBase = readApiBase(auth);
   const payload = await requestPostHogJson(
     joinPostHogPath(apiBase, `/api/projects/${encodeURIComponent(projectId)}/`),
@@ -406,6 +407,7 @@ const plugin: DesktopCodePlugin = {
           label: "Code",
           type: "string",
           required: true,
+          secret: true,
         },
         {
           key: "redirectUri",

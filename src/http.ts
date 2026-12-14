@@ -2,7 +2,6 @@ import type { DesktopPluginOperationContext } from "@bitsentry/plugin-sdk";
 import {
   DEFAULT_HTTP_TIMEOUT_MS,
   DEFAULT_MAX_BODY_BYTES,
-  deadlineSignal,
   fetchJson,
   formatRedactedHttpError,
   parseAllowedBaseUrls,
@@ -16,15 +15,26 @@ export const POSTHOG_DEFAULT_BASE_URL = "https://us.posthog.com";
 export const POSTHOG_EU_BASE_URL = "https://eu.posthog.com";
 export const POSTHOG_DEFAULT_LOCATION = "us";
 export const POSTHOG_PROJECT_QUERY_CONCURRENCY = 3;
+
 const POSTHOG_MAX_PAGINATION_PAGES = 50;
 const POSTHOG_MAX_BACKOFF_MS = 30_000;
 const POSTHOG_DEFAULT_MAX_RETRIES = 4;
-
 const POSTHOG_BUILTIN_ALLOWED_ORIGINS = [
   POSTHOG_DEFAULT_BASE_URL,
   POSTHOG_EU_BASE_URL,
 ];
 const POSTHOG_ALLOWED_BASE_URLS_ENV = "POSTHOG_ALLOWED_BASE_URLS";
+const ENCODED_TRAVERSAL_PATTERN = /%(?:2e|2f|5c)/i;
+
+class PostHogHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "PostHogHttpError";
+    this.status = status;
+  }
+}
 
 export type PostHogJsonRequestOptions = {
   method?: string;
@@ -63,6 +73,32 @@ export function readScalarString(value: unknown, fallback = ""): string {
   return fallback;
 }
 
+export function requireProjectId(value: unknown): string {
+  const normalized = readScalarString(value);
+  if (normalized.length === 0) {
+    throw new Error("projectId is required.");
+  }
+  if (normalized === "." || normalized === "..") {
+    throw new Error(`Invalid PostHog projectId: "${normalized}".`);
+  }
+  return normalized;
+}
+
+export function deduplicateProjectIds(values: readonly string[]): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of values) {
+    if (rawId === "." || rawId === "..") {
+      throw new Error(`Invalid PostHog projectId: "${rawId}".`);
+    }
+    if (!seen.has(rawId)) {
+      seen.add(rawId);
+      unique.push(rawId);
+    }
+  }
+  return unique;
+}
+
 export function pickFirstString(...values: readonly unknown[]): string | null {
   for (const value of values) {
     const normalized = readScalarString(value);
@@ -75,17 +111,17 @@ export function pickFirstString(...values: readonly unknown[]): string | null {
 }
 
 export function optionalNumber(value: unknown): number | null {
-  if (value === null || value === undefined || typeof value === "boolean") {
-    return null;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
   }
 
-  if (typeof value === "string" && value.trim().length === 0) {
-    return null;
-  }
-
-  const parsed = Number(value);
-  if (Number.isFinite(parsed)) {
-    return parsed;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
   }
 
   return null;
@@ -96,46 +132,65 @@ function readPostHogAllowedBaseUrlsEnv(): string {
   return readString(envValue);
 }
 
-function normalizeAllowedBaseUrlList(rawEnv: string): string {
-  return rawEnv
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0)
-    .map((entry) => (entry.includes("://") ? entry : `https://${entry}`))
-    .join(",");
-}
-
 function readExtraAllowedOrigins(): string[] {
   const rawEnv = readPostHogAllowedBaseUrlsEnv();
   if (rawEnv.length === 0) {
     return [];
   }
 
-  return parseAllowedBaseUrls(normalizeAllowedBaseUrlList(rawEnv));
+  const allowed: string[] = [];
+  for (const rawEntry of rawEnv.split(",")) {
+    const entry = rawEntry.trim();
+    if (entry.length === 0) {
+      continue;
+    }
+    const candidate = entry.includes("://") ? entry : `https://${entry}`;
+    try {
+      allowed.push(...parseAllowedBaseUrls(candidate));
+    } catch {
+      continue;
+    }
+  }
+
+  return allowed;
+}
+
+function formatNormalizedBaseUrl(validated: URL): string {
+  if (validated.pathname === "/") {
+    return validated.origin;
+  }
+  return `${validated.origin}${validated.pathname}`;
 }
 
 function resolvePostHogBaseUrl(baseUrl: unknown): string {
   const normalized = readScalarString(baseUrl, POSTHOG_DEFAULT_BASE_URL);
   const parsed = validateBaseUrl(normalized, { preservePath: true });
-  const allowedOrigins = [
-    ...POSTHOG_BUILTIN_ALLOWED_ORIGINS,
-    ...readExtraAllowedOrigins(),
-  ];
 
   try {
-    const validated = validateBaseUrl(normalized, {
-      allowedOrigins,
+    const builtinValidated = validateBaseUrl(normalized, {
+      allowedOrigins: POSTHOG_BUILTIN_ALLOWED_ORIGINS,
       preservePath: true,
     });
-    if (validated.pathname === "/") {
-      return validated.origin;
+    return formatNormalizedBaseUrl(builtinValidated);
+  } catch {
+    const extraOrigins = readExtraAllowedOrigins();
+    const allowedOrigins = [
+      ...POSTHOG_BUILTIN_ALLOWED_ORIGINS,
+      ...extraOrigins,
+    ];
+    try {
+      const validated = validateBaseUrl(normalized, {
+        allowedOrigins,
+        preservePath: true,
+      });
+      return formatNormalizedBaseUrl(validated);
+    } catch (error) {
+      const pathSuffix = parsed.pathname === "/" ? "" : parsed.pathname;
+      throw new Error(
+        `PostHog base URL "${parsed.host.toLowerCase()}${pathSuffix}" is not in the allowlist. Set ${POSTHOG_ALLOWED_BASE_URLS_ENV} to whitelist self-hosted instances.`,
+        { cause: error },
+      );
     }
-    return `${validated.origin}${validated.pathname}`;
-  } catch (error) {
-    throw new Error(
-      `PostHog base URL "${parsed.host.toLowerCase()}" is not in the allowlist. Set ${POSTHOG_ALLOWED_BASE_URLS_ENV} to whitelist self-hosted instances.`,
-      { cause: error },
-    );
   }
 }
 
@@ -205,10 +260,27 @@ export async function requestPostHogJson(
   });
 
   if (!result.ok) {
-    throw new Error(extractPostHogErrorMessage(result, options.secrets));
+    throw new PostHogHttpError(
+      extractPostHogErrorMessage(result, options.secrets),
+      result.status,
+    );
   }
 
   return result.data;
+}
+
+export function isIsolatableProjectError(reason: unknown): boolean {
+  return (
+    reason instanceof PostHogHttpError &&
+    (reason.status === 403 || reason.status === 404)
+  );
+}
+
+export function formatErrorReason(reason: unknown): string {
+  if (reason instanceof Error) {
+    return reason.message;
+  }
+  return "Unknown PostHog query error.";
 }
 
 function parsePaginatedResponse(payload: unknown): PaginatedResponse {
@@ -243,9 +315,33 @@ function resolveSameOriginNextUrl(
 
   const base = new URL(apiBase);
   const basePath = base.pathname.replace(/\/+$/, "");
-  const parsed = new URL(nextUrl, currentUrl ?? `${apiBase}/`);
+  let parsed: URL;
+  try {
+    parsed = new URL(nextUrl, currentUrl ?? `${apiBase}/`);
+  } catch (error) {
+    throw new Error("PostHog API returned an invalid pagination URL.", {
+      cause: error,
+    });
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new Error("Refusing to follow non-HTTPS PostHog pagination URL.");
+  }
+
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(
+      "Refusing to follow PostHog pagination URL containing embedded credentials.",
+    );
+  }
+
   if (parsed.origin !== base.origin) {
     throw new Error("Refusing to follow cross-origin PostHog pagination URL.");
+  }
+
+  if (ENCODED_TRAVERSAL_PATTERN.test(parsed.pathname)) {
+    throw new Error(
+      "Refusing to follow PostHog pagination URL with encoded path traversal.",
+    );
   }
 
   if (
@@ -267,43 +363,38 @@ export async function fetchAllPaginated(
   accessToken: string,
   operation?: DesktopPluginOperationContext,
 ): Promise<unknown[]> {
-  const shared = deadlineSignal(operation, DEFAULT_HTTP_TIMEOUT_MS);
-  const sharedOperation: DesktopPluginOperationContext = {
-    ...operation,
-    signal: shared.signal,
-    deadlineAt: Date.now() + shared.remainingMs,
-  };
+  const out: unknown[] = [];
+  const seenUrls = new Set<string>();
+  let nextUrl: string | null = initialUrl;
+  let pageCount = 0;
 
-  try {
-    const out: unknown[] = [];
-    let nextUrl: string | null = initialUrl;
-    let pageCount = 0;
-
-    while (nextUrl !== null) {
-      if (pageCount >= POSTHOG_MAX_PAGINATION_PAGES) {
-        throw new Error(
-          `PostHog paginator exceeded ${String(POSTHOG_MAX_PAGINATION_PAGES)} pages without exhausting results.`,
-        );
-      }
-      pageCount += 1;
-
-      const currentUrl = nextUrl;
-      const payload = await requestPostHogJson(currentUrl, {
-        method: "GET",
-        headers: authHeaders(accessToken),
-        operation: sharedOperation,
-        secrets: [accessToken],
-        label: "PostHog paginated response",
-      });
-      const parsed = parsePaginatedResponse(payload);
-      out.push(...parsed.results);
-      nextUrl = resolveSameOriginNextUrl(parsed.next, apiBase, currentUrl);
+  while (nextUrl !== null) {
+    if (seenUrls.has(nextUrl)) {
+      throw new Error("PostHog paginator detected a repeated pagination URL.");
     }
+    seenUrls.add(nextUrl);
 
-    return out;
-  } finally {
-    shared.cleanup();
+    if (pageCount >= POSTHOG_MAX_PAGINATION_PAGES) {
+      throw new Error(
+        `PostHog paginator exceeded ${String(POSTHOG_MAX_PAGINATION_PAGES)} pages without exhausting results.`,
+      );
+    }
+    pageCount += 1;
+
+    const currentUrl = nextUrl;
+    const payload = await requestPostHogJson(currentUrl, {
+      method: "GET",
+      headers: authHeaders(accessToken),
+      operation,
+      secrets: [accessToken],
+      label: "PostHog paginated response",
+    });
+    const parsed = parsePaginatedResponse(payload);
+    out.push(...parsed.results);
+    nextUrl = resolveSameOriginNextUrl(parsed.next, apiBase, currentUrl);
   }
+
+  return out;
 }
 
 export function toAbortError(signal: AbortSignal): Error {
@@ -314,25 +405,6 @@ export function toAbortError(signal: AbortSignal): Error {
     return new Error(signal.reason);
   }
   return new Error("Operation cancelled.");
-}
-
-export function createSharedOperation(
-  operation?: DesktopPluginOperationContext,
-): {
-  operation: DesktopPluginOperationContext;
-  signal: AbortSignal;
-  cleanup: () => void;
-} {
-  const deadline = deadlineSignal(operation, DEFAULT_HTTP_TIMEOUT_MS);
-  return {
-    operation: {
-      ...operation,
-      signal: deadline.signal,
-      deadlineAt: Date.now() + deadline.remainingMs,
-    },
-    signal: deadline.signal,
-    cleanup: deadline.cleanup,
-  };
 }
 
 export async function mapWithConcurrencySettled<T, R>(
@@ -355,14 +427,18 @@ export async function mapWithConcurrencySettled<T, R>(
     while (nextIndex < items.length) {
       const currentIndex = nextIndex;
       nextIndex += 1;
-      const item = items.at(currentIndex);
-      if (item === undefined) {
-        continue;
-      }
       if (signal?.aborted) {
         results[currentIndex] = {
           status: "rejected",
           reason: toAbortError(signal),
+        };
+        continue;
+      }
+      const item = items.at(currentIndex);
+      if (item === undefined) {
+        results[currentIndex] = {
+          status: "rejected",
+          reason: new Error("Missing concurrency queue item."),
         };
         continue;
       }

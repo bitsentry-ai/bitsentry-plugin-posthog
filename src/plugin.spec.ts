@@ -18,6 +18,7 @@ import {
   buildIssueWhereFilters,
   escapeHogQLLikePattern,
   mapLevel,
+  rowToObject,
 } from "./hogql.js";
 import plugin from "./plugin.js";
 
@@ -557,44 +558,47 @@ describe("PostHog plugin package", () => {
   });
 
   it("returns null instead of fabricating current timestamps when timestamps are missing", async () => {
-    const stubFetch = createStubFetch([
-      {
-        status: 200,
-        json: {
+    const stubFetch = createStubFetch((call) => {
+      if (call.url.includes("/projects/proj-missing/")) {
+        return createJsonResponse({
           columns: ISSUE_COLUMNS,
           results: [
             makeIssueRow({
               fingerprint: "fp-missing-ts",
-              projectId: "177710",
+              projectId: "proj-missing",
               firstSeen: null,
               lastSeen: null,
             }),
+          ],
+        });
+      }
+      if (call.url.includes("/projects/proj-real/")) {
+        return createJsonResponse({
+          columns: ISSUE_COLUMNS,
+          results: [
             makeIssueRow({
               fingerprint: "fp-real-ts",
-              projectId: "177710",
+              projectId: "proj-real",
               firstSeen: "2026-05-01T00:00:00.000Z",
               lastSeen: "2026-05-02T00:00:00.000Z",
             }),
           ],
-        },
-      },
-      {
-        status: 200,
-        json: {
-          columns: EVENT_COLUMNS,
-          results: [
-            makeEventRow({
-              uuid: "ev-missing-ts",
-              timestamp: null,
-            }),
-          ],
-        },
-      },
-    ]);
+        });
+      }
+      return createJsonResponse({
+        columns: EVENT_COLUMNS,
+        results: [
+          makeEventRow({
+            uuid: "ev-missing-ts",
+            timestamp: null,
+          }),
+        ],
+      });
+    });
     vi.stubGlobal("fetch", stubFetch);
 
     const issueResult = await action("query_issues").execute(
-      makeContext({ projectIds: ["177710"], limit: 5 }),
+      makeContext({ projectIds: ["proj-missing", "proj-real"], limit: 5 }),
     );
     const issues = readDataArray(issueResult.data, "issues");
 
@@ -712,7 +716,7 @@ describe("PostHog plugin package", () => {
     expect(escapeHogQLLikePattern("50%_done\\ok")).toBe("50\\%\\_done\\\\ok");
 
     const filters = buildIssueWhereFilters("```sql\n50%_foo\n```");
-    expect(filters[1]).toContain("ILIKE '%```sql\n50\\\\%\\\\_foo\n```%'");
+    expect(filters[2]).toContain("ILIKE '%```sql\n50\\\\%\\\\_foo\n```%'");
 
     const stubFetch = createStubFetch([
       {
@@ -917,5 +921,346 @@ describe("PostHog plugin package", () => {
     expect(stubFetch.calls[0].url).toBe(
       "https://self-hosted.posthog.internal/api/projects/177710/query/",
     );
+  });
+
+  it("preserves ClickHouse byte order for mixed-case fingerprints at tied timestamps", async () => {
+    const stubFetch = createStubFetch((call) => {
+      if (call.url.includes("/projects/proj-a/")) {
+        return createJsonResponse({
+          columns: ISSUE_COLUMNS,
+          results: [
+            makeIssueRow({
+              fingerprint: "Zeta",
+              projectId: "proj-a",
+              lastSeen: "2026-05-12T10:00:00.000Z",
+            }),
+            makeIssueRow({
+              fingerprint: "alpha",
+              projectId: "proj-a",
+              lastSeen: "2026-05-12T10:00:00.000Z",
+            }),
+          ],
+        });
+      }
+      return createJsonResponse({
+        columns: ISSUE_COLUMNS,
+        results: [
+          makeIssueRow({
+            fingerprint: "b-1",
+            projectId: "proj-b",
+            lastSeen: "2026-05-12T11:00:00.000Z",
+          }),
+        ],
+      });
+    });
+    vi.stubGlobal("fetch", stubFetch);
+
+    const result = await action("query_issues").execute(
+      makeContext({ projectIds: ["proj-a", "proj-b"], limit: 2 }),
+    );
+    const issues = readDataArray(result.data, "issues");
+    expect(issues.map((issue) => issue.id)).toEqual([
+      "proj-b:b-1",
+      "proj-a:Zeta",
+    ]);
+    expect(decodeCursorJson(result.data)).toMatchObject({
+      "proj-a": {
+        timestamp: "2026-05-12T10:00:00.000Z",
+        fingerprint: "Zeta",
+      },
+    });
+  });
+
+  it("preserves microsecond cursor precision and treats offset-less ClickHouse timestamps as UTC", async () => {
+    const stubFetch = createStubFetch([
+      {
+        status: 200,
+        json: {
+          columns: EVENT_COLUMNS,
+          results: [
+            makeEventRow({
+              uuid: "ev-1",
+              timestamp: "2026-05-12 04:55:40.560789",
+            }),
+          ],
+        },
+      },
+    ]);
+    vi.stubGlobal("fetch", stubFetch);
+
+    const result = await action("list_issue_events").execute(
+      makeContext(
+        {
+          issueId: "177710:fp-1",
+          cursor: JSON.stringify({
+            "177710": {
+              timestamp: "2026-05-12 04:55:40.560789",
+              uuid: "ev-0",
+            },
+          }),
+        },
+        { actionId: "list_issue_events" },
+      ),
+    );
+
+    const query = readHogQLFromBody(stubFetch.calls[0].body);
+    expect(query).toContain(
+      "toDateTime64('2026-05-12 04:55:40.560789', 6, 'UTC')",
+    );
+    const events = readDataArray(result.data, "events");
+    expect(events[0].dateCreated).toBe("2026-05-12T04:55:40.560Z");
+  });
+
+  it("throws on transient 5xx project failures instead of returning partial ok: true", async () => {
+    const stubFetch = createStubFetch((call) => {
+      if (call.url.includes("/projects/proj-down/")) {
+        return createJsonResponse({ detail: "Temporary outage" }, 500);
+      }
+      return createJsonResponse({
+        columns: ISSUE_COLUMNS,
+        results: [
+          makeIssueRow({
+            fingerprint: "fp-ok",
+            projectId: "proj-ok",
+          }),
+        ],
+      });
+    });
+    vi.stubGlobal("fetch", stubFetch);
+
+    await expect(
+      action("query_issues").execute(
+        makeContext({
+          projectIds: ["proj-down", "proj-ok"],
+          limit: 5,
+        }),
+      ),
+    ).rejects.toThrow("PostHog API 500: Temporary outage");
+  });
+
+  it("preserves a 403 project's startCursor while sibling projects paginate", async () => {
+    const stubFetch = createStubFetch((call) => {
+      if (call.url.includes("/projects/proj-forbidden/")) {
+        return createJsonResponse({ detail: "Forbidden" }, 403);
+      }
+      return createJsonResponse({
+        columns: ISSUE_COLUMNS,
+        results: [
+          makeIssueRow({
+            fingerprint: "ok-1",
+            projectId: "proj-ok",
+            lastSeen: "2026-05-12T11:00:00.000Z",
+          }),
+          makeIssueRow({
+            fingerprint: "ok-2",
+            projectId: "proj-ok",
+            lastSeen: "2026-05-12T10:00:00.000Z",
+          }),
+        ],
+      });
+    });
+    vi.stubGlobal("fetch", stubFetch);
+
+    const startCursor = {
+      timestamp: "2026-05-12T09:00:00.000Z",
+      fingerprint: "prev-fp",
+    };
+
+    const result = await action("query_issues").execute(
+      makeContext({
+        projectIds: ["proj-forbidden", "proj-ok"],
+        limit: 1,
+        cursor: JSON.stringify({ "proj-forbidden": startCursor }),
+      }),
+    );
+
+    expect(result.ok).toBe(true);
+    expect(decodeCursorJson(result.data)).toMatchObject({
+      "proj-forbidden": startCursor,
+      "proj-ok": {
+        timestamp: "2026-05-12T11:00:00.000Z",
+        fingerprint: "ok-1",
+      },
+    });
+  });
+
+  it("rejects cross-origin, credentialed, encoded-traversal, looping, and 3xx pagination responses", async () => {
+    vi.stubEnv(
+      "POSTHOG_ALLOWED_BASE_URLS",
+      "https://self-hosted.posthog.internal/posthog",
+    );
+    const auth = {
+      accessToken: "phx_test_secret_token_123456",
+      baseUrl: "https://self-hosted.posthog.internal/posthog",
+    };
+
+    const stubFetch = createStubFetch([
+      createJsonResponse({
+        results: [],
+        next: "https://evil.example/posthog/api/organizations/?page=2",
+      }),
+      createJsonResponse({
+        results: [],
+        next: "https://user:pass@self-hosted.posthog.internal/posthog/api/organizations/?page=2",
+      }),
+      createJsonResponse({
+        results: [],
+        next: "https://self-hosted.posthog.internal/posthog/%2e%2e/admin/tokens",
+      }),
+      createJsonResponse({
+        results: [],
+        next: "https://self-hosted.posthog.internal/posthog/api/org%2fadmin",
+      }),
+      createJsonResponse({
+        results: [],
+        next: "https://self-hosted.posthog.internal/posthog/api/organizations/",
+      }),
+      new Response(null, {
+        status: 302,
+        headers: { location: "https://evil.example/steal" },
+      }),
+    ]);
+    vi.stubGlobal("fetch", stubFetch);
+
+    await expect(
+      action("list_organizations").execute(
+        makeContext({}, { actionId: "list_organizations", auth }),
+      ),
+    ).rejects.toThrow("cross-origin");
+
+    await expect(
+      action("list_organizations").execute(
+        makeContext({}, { actionId: "list_organizations", auth }),
+      ),
+    ).rejects.toThrow("embedded credentials");
+
+    await expect(
+      action("list_organizations").execute(
+        makeContext({}, { actionId: "list_organizations", auth }),
+      ),
+    ).rejects.toThrow("outside the configured base path");
+
+    await expect(
+      action("list_organizations").execute(
+        makeContext({}, { actionId: "list_organizations", auth }),
+      ),
+    ).rejects.toThrow("encoded path traversal");
+
+    await expect(
+      action("list_organizations").execute(
+        makeContext({}, { actionId: "list_organizations", auth }),
+      ),
+    ).rejects.toThrow("repeated pagination URL");
+
+    await expect(
+      action("list_organizations").execute(
+        makeContext({}, { actionId: "list_organizations", auth }),
+      ),
+    ).rejects.toThrow("redirects are not allowed");
+  });
+
+  it("redacts OAuth secrets echoed in PostHog error responses", async () => {
+    const stubFetch = createStubFetch([
+      {
+        status: 400,
+        json: {
+          error_description:
+            "Rejected code=secret-auth-code verifier=secret-pkce-verifier secret=secret-client-val",
+        },
+      },
+    ]);
+    vi.stubGlobal("fetch", stubFetch);
+
+    let thrownMessage = "";
+    try {
+      await action("exchange_code_for_token").execute(
+        makeContext(
+          {
+            clientId: "client-1",
+            clientSecret: "secret-client-val",
+            code: "secret-auth-code",
+            redirectUri: "http://127.0.0.1:48174/oauth/posthog/callback",
+            codeVerifier: "secret-pkce-verifier",
+          },
+          { actionId: "exchange_code_for_token" },
+        ),
+      );
+    } catch (error) {
+      thrownMessage = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(thrownMessage).toContain("PostHog API 400:");
+    expect(thrownMessage).not.toContain("secret-auth-code");
+    expect(thrownMessage).not.toContain("secret-pkce-verifier");
+    expect(thrownMessage).not.toContain("secret-client-val");
+  });
+
+  it("validates cursors, timestamps, projectIds, and issueIds upfront before firing HTTP requests", async () => {
+    const stubFetch = createStubFetch([
+      createJsonResponse({ columns: ISSUE_COLUMNS, results: [] }),
+    ]);
+    vi.stubGlobal("fetch", stubFetch);
+
+    await expect(
+      action("query_issues").execute(
+        makeContext({ projectIds: ["proj-a"], cursor: "{not-json" }),
+      ),
+    ).rejects.toThrow("Invalid PostHog issue pagination cursor");
+
+    await expect(
+      action("query_issues").execute(
+        makeContext({
+          projectIds: ["proj-a", "proj-b"],
+          cursor: JSON.stringify({
+            "proj-a": { timestamp: "not-a-date", fingerprint: "fp-1" },
+          }),
+        }),
+      ),
+    ).rejects.toThrow(
+      'Invalid PostHog issue pagination cursor for project "proj-a"',
+    );
+
+    await expect(
+      action("list_issues").execute(
+        makeContext({ projectIds: ["proj-a"], since: 12345 }),
+      ),
+    ).rejects.toThrow("Invalid PostHog since timestamp filter");
+
+    await expect(
+      action("list_issue_events").execute(
+        makeContext({ issueId: "177710:" }, { actionId: "list_issue_events" }),
+      ),
+    ).rejects.toThrow("non-empty fingerprint");
+
+    await expect(
+      action("get_project").execute(
+        makeContext({ projectId: ".." }, { actionId: "get_project" }),
+      ),
+    ).rejects.toThrow('Invalid PostHog projectId: ".."');
+
+    expect(stubFetch.calls).toHaveLength(0);
+  });
+
+  it("deduplicates projectIds, keeps US/EU working despite malformed env entries, and guards rowToObject against __proto__", async () => {
+    vi.stubEnv(
+      "POSTHOG_ALLOWED_BASE_URLS",
+      "not a valid url, https://ok.example",
+    );
+    const stubFetch = createStubFetch([
+      createJsonResponse({ columns: ISSUE_COLUMNS, results: [] }),
+    ]);
+    vi.stubGlobal("fetch", stubFetch);
+
+    await action("query_issues").execute(
+      makeContext({ projectIds: ["177710", "177710"] }),
+    );
+    expect(stubFetch.calls).toHaveLength(1);
+
+    const row = rowToObject(
+      [{ polluted: true }, "fp-1"],
+      ["__proto__", "fingerprint"],
+    );
+    expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
+    expect(row.fingerprint).toBe("fp-1");
   });
 });
