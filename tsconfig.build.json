@@ -8,6 +8,6 @@
     "outDir": "./dist",
     "rootDir": "./src"
   },
-  "include": ["src/plugin.ts"],
+  "include": ["src/**/*.ts"],
   "exclude": ["dist", "node_modules", "src/**/*.spec.ts"]
 }

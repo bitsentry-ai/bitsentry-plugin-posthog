@@ -4,18 +4,18 @@
 
 ## Hard stops
 
-- Read-only: every action is `riskLevel: "read"`, including the OAuth helpers. Add a write action only when a maintainer asks.
+- Query actions and `build_authorize_url` are `riskLevel: "read"`. Credential-minting OAuth POST actions (`exchange_code_for_token` and `refresh_token`) declare `riskLevel: "write"` per `@bitsentry/plugin-sdk` manifest safety rules and are never retried. Add any other write action only when a maintainer asks.
 - Never call a real PostHog project unless asked. Tests in `src/plugin.spec.ts` stub `fetch`.
 - Keep `accessToken`, `refreshToken`, `clientSecret` and `codeVerifier` out of logs, errors and summaries. Only the OAuth exchange and refresh actions return tokens, in `data`, for the host.
-- Requests go only over HTTPS to a built-in PostHog host or one in `POSTHOG_ALLOWED_BASE_URLS`. Redirects and cross-origin `next` pagination links are refused (`resolveSameOriginNextUrl`).
-- Escape every HogQL string or timestamp with `quoteHogQLString` or `quoteHogQLUtcDateTime64`; numbers are bounded integers before interpolation.
+- Requests go only over HTTPS to a built-in PostHog host or one in `POSTHOG_ALLOWED_BASE_URLS` (preserving self-hosted subpaths). Redirects and cross-origin or out-of-prefix `next` pagination links are refused (`resolveSameOriginNextUrl`).
+- Escape every HogQL string, LIKE pattern, or timestamp with `quoteHogQLString`, `escapeHogQLLikePattern`, or `quoteHogQLUtcDateTime64`; numbers are bounded integers before interpolation.
 
 ## Verify
 
 CI (`ci.yml`, `knip.yml`):
 
 ```sh
-pnpm install --frozen-lockfile && pnpm run format && pnpm run lint && pnpm test && pnpm run build && pnpm pack --dry-run && pnpm knip
+pnpm install --frozen-lockfile && pnpm run format && pnpm run lint && pnpm run typecheck && pnpm test && pnpm run build && pnpm pack --dry-run && pnpm knip
 ```
 
 ## Commits and PRs
