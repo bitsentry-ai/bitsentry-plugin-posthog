@@ -53,6 +53,6 @@
     "vitest": "^4.0.8"
   },
   "dependencies": {
-    "@bitsentry/plugin-sdk": "https://github.com/bitsentry-ai/bitsentry-plugin-sdk/releases/download/v0.2.0/bitsentry-plugin-sdk-0.2.0.tgz"
+    "@bitsentry/plugin-sdk": "https://github.com/bitsentry-ai/bitsentry-plugin-sdk/releases/download/v0.3.0/bitsentry-plugin-sdk-0.3.0.tgz"
   }
 }
