@@ -1195,6 +1195,38 @@ describe("PostHog plugin package", () => {
     expect(thrownMessage).not.toContain("secret-client-val");
   });
 
+  it("never repeats an answer that is not a PostHog error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      createStubFetch([
+        createTextResponse("Denied: client_id=client-1&scope=all", 401),
+      ]),
+    );
+
+    await expect(
+      action("refresh_token").execute(
+        makeContext(
+          { clientId: "client-1", refreshToken: "refresh-token-value" },
+          { actionId: "refresh_token" },
+        ),
+      ),
+    ).rejects.toThrow(/^(?!.*client-1)PostHog API 401/);
+  });
+
+  it("never shows an access token that has a line break in it", async () => {
+    await expect(
+      action("list_organizations").execute(
+        makeContext(
+          {},
+          {
+            actionId: "list_organizations",
+            auth: { accessToken: "wrapped-key\n998877" },
+          },
+        ),
+      ),
+    ).rejects.toThrow(/^(?!.*998877).*\[REDACTED\]/s);
+  });
+
   it("validates cursors, timestamps, projectIds, and issueIds upfront before firing HTTP requests", async () => {
     const stubFetch = createStubFetch([
       createJsonResponse({ columns: ISSUE_COLUMNS, results: [] }),

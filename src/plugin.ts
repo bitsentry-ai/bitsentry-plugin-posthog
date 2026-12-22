@@ -27,6 +27,7 @@ import {
   POSTHOG_DEFAULT_BASE_URL,
   POSTHOG_EU_BASE_URL,
   fetchPaginatedRecords,
+  formatPostHogError,
   joinPostHogPath,
   readApiBase,
   requestPostHogJson,
@@ -262,6 +263,7 @@ const plugin: DesktopCodePlugin = {
         joinPostHogPath(readApiBase(auth), "/oauth/authorize/"),
       resolveTokenUrl: (auth) =>
         joinPostHogPath(readApiBase(auth), "/oauth/token/"),
+      formatError: formatPostHogError,
     }),
     readAction(
       "list_organizations",
