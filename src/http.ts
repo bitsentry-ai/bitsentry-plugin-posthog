@@ -6,9 +6,11 @@ import {
   PluginHttpError,
   extractJsonErrorField,
   fetchJson,
+  redactText,
   resolveAllowedBaseUrl,
   resolveSameOriginUrl,
   toAbortError,
+  type FetchJsonResult,
 } from "@bitsentry/plugin-sdk/http";
 import {
   isPlainRecord,
@@ -57,6 +59,18 @@ export function joinPostHogPath(apiBase: string, path: string): string {
   return `${apiBase}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
+export function formatPostHogError(
+  result: Extract<FetchJsonResult, { ok: false }>,
+  secrets: readonly string[],
+): string {
+  if (result.status < 400) return redactText(result.error, { secrets });
+  const detail = extractJsonErrorField(result.bodyText, {
+    combineOAuthError: true,
+    secrets,
+  });
+  return `PostHog API ${String(result.status)}: ${detail ?? "Unknown PostHog API error"}`;
+}
+
 export async function requestPostHogJson(
   url: string,
   accessToken: string,
@@ -65,10 +79,9 @@ export async function requestPostHogJson(
   jsonBody?: unknown,
   idempotent = false,
 ): Promise<unknown> {
-  const isPost = jsonBody !== undefined;
   const secrets = [accessToken];
   const result = await fetchJson(url, {
-    method: isPost ? "POST" : "GET",
+    method: jsonBody === undefined ? "GET" : "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
       Accept: "application/json",
@@ -84,15 +97,7 @@ export async function requestPostHogJson(
   if (result.ok) {
     return result.data;
   }
-  let message = result.error;
-  if (result.status >= 400) {
-    const detail = extractJsonErrorField(result.bodyText, { secrets });
-    message = result.error.replace(/^HTTP /, "PostHog API ");
-    if (detail !== undefined) {
-      message = `PostHog API ${String(result.status)}: ${detail}`;
-    }
-  }
-  throw new PluginHttpError(result.status, message);
+  throw new PluginHttpError(result.status, formatPostHogError(result, secrets));
 }
 
 function isOutsideBasePath(
